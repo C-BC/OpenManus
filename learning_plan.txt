@@ -1,0 +1,553 @@
+================================================================================
+              OpenManus Agent 源码学习计划 — 7天精读指南
+================================================================================
+
+项目简介:
+  OpenManus 是一个基于 LLM 的多功能 AI Agent 框架，采用 ReAct 范式
+  （Reasoning + Acting），支持工具调用、浏览器自动化、Web 搜索、代码执行、
+  MCP 协议集成以及多 Agent 协作流程编排。
+
+代码规模: 约 90 个 Python 文件
+核心架构: Agent层 → Tool层 → LLM层 → Flow编排层
+
+================================================================================
+                         第1天: 项目全景与基础设施
+================================================================================
+
+【今日主题】
+  理解项目的整体架构、配置系统和数据模型
+
+【阅读内容】（按顺序阅读）
+
+  1. main.py                        — 程序入口，理解启动流程
+  2. app/config.py                  — 配置系统（单例模式、TOML解析、多模块配置）
+  3. config/config.example.toml     — 配置文件示例（如存在）
+  4. app/schema.py                  — 核心数据模型（Message、Memory、ToolCall、AgentState）
+  5. app/exceptions.py              — 自定义异常类
+  6. app/logger.py (或 app/utils/)  — 日志系统
+
+【重点理解】
+  - Config 类如何使用单例模式 + 线程锁保证全局唯一
+  - LLMSettings 如何支持多个 LLM 配置（default + 覆盖配置）
+  - Message 类的工厂方法模式（user_message, system_message, assistant_message, tool_message）
+  - Memory 类的消息管理策略（max_messages 滑动窗口）
+  - AgentState 枚举的四个状态：IDLE → RUNNING → FINISHED / ERROR
+  - ToolCall 和 Function 的数据结构（对应 OpenAI function calling 格式）
+
+【练习题目】
+
+  1. [概念题] 画出 OpenManus 的整体架构图，标注各模块之间的依赖关系。
+     提示：Agent → LLM → Config; Agent → Tool; Flow → Agent
+
+  2. [代码题] Config 类使用了哪种设计模式？为什么需要 threading.Lock？
+     如果去掉锁会出现什么问题？
+
+  3. [代码题] Message 类重载了 __add__ 和 __radd__ 方法，这样做的好处是什么？
+     写出以下代码的输出类型：
+       msg1 = Message.user_message("hello")
+       msg2 = Message.assistant_message("hi")
+       result = msg1 + msg2
+       result2 = [msg1] + msg2
+
+  4. [设计题] Memory 类使用固定 max_messages=100 的滑动窗口策略，
+     这种策略的优缺点是什么？你能想到更好的记忆管理方案吗？
+
+  5. [阅读题] LLMSettings 中的 api_type 字段支持哪些值？
+     各自对应什么 LLM 提供商？
+
+【扩展资料】
+  - Pydantic V2 文档: https://docs.pydantic.dev/latest/
+  - Python 单例模式详解: 搜索 "Python Singleton Pattern threading"
+  - TOML 配置格式: https://toml.io/
+  - OpenAI Chat Completion API 格式: https://platform.openai.com/docs/api-reference/chat
+
+
+================================================================================
+                         第2天: LLM 集成层深度解析
+================================================================================
+
+【今日主题】
+  理解 LLM 调用封装、Token 计数、重试机制和多模态支持
+
+【阅读内容】（按顺序阅读）
+
+  1. app/llm.py                     — LLM 核心类（约 770 行，今天的重点）
+  2. app/bedrock.py                 — AWS Bedrock 集成（了解多云支持）
+
+【重点理解】
+  - LLM 类的 __new__ 单例缓存机制（按 config_name 缓存实例）
+  - 三个核心方法的区别：
+    * ask()          — 纯文本对话，支持流式/非流式
+    * ask_with_images() — 多模态对话（图文混合）
+    * ask_tool()     — 工具调用（function calling），不支持流式
+  - TokenCounter 类的 Token 计算逻辑：
+    * 文本 token 计算（tiktoken）
+    * 图像 token 计算（低/高分辨率不同算法）
+    * 消息 token 计算（含 base tokens）
+  - format_messages 静态方法如何将 Message 对象转为 OpenAI 格式
+  - 重试策略：tenacity 库的 wait_random_exponential + stop_after_attempt
+  - 流式与非流式响应的 token 统计差异
+  - TokenLimitExceeded 异常的特殊处理（不重试）
+
+【练习题目】
+
+  1. [代码分析] LLM.__new__ 方法实现了什么模式？与 Config 的单例有何不同？
+     如果两个 Agent 使用不同的 config_name 会得到同一个 LLM 实例吗？
+
+  2. [代码分析] 阅读 ask_tool 方法，回答以下问题：
+     - 为什么 tool 请求总是使用非流式模式 (stream=False)？
+     - tool_choice 参数有哪几种取值？各代表什么含义？
+     - token 限制检查的完整流程是什么？
+
+  3. [计算题] 根据 TokenCounter._calculate_high_detail_tokens 方法，
+     计算一张 3000x2000 像素的高分辨率图像需要多少 token。
+     请写出完整的计算步骤。
+
+  4. [设计题] format_messages 方法中处理 base64_image 的逻辑较为复杂，
+     画出该方法的流程图，特别标注 supports_images 为 True/False 时的不同分支。
+
+  5. [思考题] 当前的重试策略对所有异常都重试（除了 TokenLimitExceeded），
+     这是否合理？哪些情况下重试没有意义？
+
+【扩展资料】
+  - OpenAI function calling 文档: https://platform.openai.com/docs/guides/function-calling
+  - tiktoken 库: https://github.com/openai/tiktoken
+  - tenacity 重试库: https://tenacity.readthedocs.io/
+  - OpenAI Vision API（图像 token 计算规则）: https://platform.openai.com/docs/guides/vision
+  - 论文 "Reasoning Models" (o1/o3): 了解 max_completion_tokens 的使用
+
+
+================================================================================
+                     第3天: Agent 继承体系（核心架构日）
+================================================================================
+
+【今日主题】
+  理解 Agent 的四层继承架构：BaseAgent → ReActAgent → ToolCallAgent → 具体 Agent
+
+【阅读内容】（按顺序阅读）
+
+  1. app/agent/base.py              — 基础 Agent（状态机、执行循环、记忆管理）
+  2. app/agent/react.py             — ReAct Agent（think-act 范式）
+  3. app/agent/toolcall.py          — 工具调用 Agent（工具选择、执行、特殊工具处理）
+  4. app/prompt/toolcall.py         — ToolCallAgent 的提示词
+  5. app/agent/__init__.py          — Agent 模块导出
+
+【重点理解】
+  - BaseAgent.run() 的执行循环：
+    * 状态检查 → 状态转换 → step 循环 → 卡住检测 → 清理
+    * state_context 异步上下文管理器的精妙设计
+  - ReActAgent.step() 如何将执行分解为 think() + act()
+  - ToolCallAgent.think() 的完整流程：
+    * 添加 next_step_prompt → 调用 LLM ask_tool → 解析 tool_calls
+    * 三种 tool_choice 模式的处理差异（NONE/AUTO/REQUIRED）
+    * TokenLimitExceeded 的优雅降级处理
+  - ToolCallAgent.act() 的执行流程：
+    * 遍历 tool_calls → execute_tool → 处理结果 → 加入记忆
+    * max_observe 截断策略
+  - execute_tool 的错误处理层次
+  - _handle_special_tool 的终止判断机制
+  - is_stuck() 的重复检测算法
+  - cleanup() 的资源清理设计
+
+【练习题目】
+
+  1. [架构题] 画出 Agent 的四层继承关系图，标注每一层新增了哪些关键方法和属性。
+     哪些方法是抽象的？哪些提供了默认实现？
+
+  2. [代码追踪] 从 main.py 开始，追踪一次完整的 Agent 执行流程：
+     agent.run("写一个Python脚本") → ... → 最终返回结果
+     写出调用链中每个方法的作用。
+
+  3. [代码分析] state_context 使用了 @asynccontextmanager，回答：
+     - 如果 step() 中抛出异常，状态会变成什么？
+     - finally 块中为什么要恢复 previous_state 而不是设为 IDLE？
+
+  4. [代码分析] ToolCallAgent.think() 中对 tool_choices 的三种模式处理，
+     分别写出 NONE、AUTO、REQUIRED 模式下的返回逻辑：
+     - 有 tool_calls 时返回什么？
+     - 没有 tool_calls 但有 content 时返回什么？
+     - 都没有时返回什么？
+
+  5. [设计题] is_stuck() 方法通过检测连续重复的 assistant 消息来判断卡住，
+     duplicate_threshold 默认为 2。这种检测方式有什么局限性？
+     你能设计一个更鲁棒的"卡住检测"算法吗？
+
+  6. [动手题] 如果要实现一个 ReActAgent 的子类（不使用工具调用），
+     你需要实现哪些方法？写出一个最小化的实现框架。
+
+【扩展资料】
+  - ReAct 论文: "ReAct: Synergizing Reasoning and Acting in Language Models"
+    https://arxiv.org/abs/2210.03629
+  - Python 抽象基类 (ABC): https://docs.python.org/3/library/abc.html
+  - asynccontextmanager: https://docs.python.org/3/library/contextlib.html
+  - Agent 设计模式综述: 搜索 "LLM Agent Design Patterns 2024"
+
+
+================================================================================
+                     第4天: 工具系统（Tool 体系全解）
+================================================================================
+
+【今日主题】
+  理解工具的基类设计、工具集合管理，以及各种内置工具的实现
+
+【阅读内容】（按顺序阅读）
+
+  1. app/tool/base.py               — 工具基类（BaseTool, ToolResult）
+  2. app/tool/tool_collection.py    — 工具集合管理
+  3. app/tool/terminate.py          — 终止工具（最简单的工具实现）
+  4. app/tool/python_execute.py     — Python 代码执行工具
+  5. app/tool/bash.py               — Bash 命令执行工具
+  6. app/tool/str_replace_editor.py — 文件编辑工具
+  7. app/tool/planning.py           — 计划管理工具（约 360 行）
+  8. app/tool/web_search.py         — Web 搜索工具（多引擎、重试、内容抓取）
+  9. app/tool/search/base.py        — 搜索引擎基类
+  10. app/tool/search/google_search.py — Google 搜索实现
+  11. app/tool/__init__.py           — 工具模块导出
+
+【重点理解】
+  - BaseTool 的设计：
+    * name, description, parameters 三元组定义
+    * to_param() 如何转为 OpenAI function calling 格式
+    * execute() 抽象方法的异步设计
+    * success_response / fail_response 工厂方法
+  - ToolResult 的设计：
+    * output / error / base64_image / system 四个字段
+    * __bool__ / __add__ / __str__ 运算符重载
+  - ToolCollection 的管理功能：
+    * 以元组存储工具（不可变），tool_map 字典快速查找
+    * to_params() 批量转换
+    * execute() 方法的调度逻辑
+    * add_tool / add_tools 的去重逻辑
+  - PythonExecute 的安全沙箱设计：
+    * multiprocessing.Process 隔离执行
+    * timeout 超时控制
+    * safe_globals 环境隔离
+  - PlanningTool 的 CRUD 操作：
+    * create / update / get / list / mark_step / delete / set_active
+    * plans 字典的数据结构
+  - WebSearch 的多引擎回退策略：
+    * 搜索引擎优先级与回退链
+    * SearchResult / SearchResponse 的结构化输出
+
+【练习题目】
+
+  1. [代码分析] BaseTool.to_param() 的输出格式与 OpenAI 的 function calling
+     格式对比，确认它们是否完全匹配。写出一个具体工具的 to_param() 输出。
+
+  2. [代码分析] PythonExecute 使用 multiprocessing 而不是 subprocess 或 exec，
+     分析这种选择的优缺点。它的安全性如何？有哪些潜在的安全风险？
+
+  3. [设计题] ToolCollection 用元组 (tuple) 存储工具列表，
+     add_tool 时通过 self.tools += (tool,) 来添加。
+     这种设计与使用列表 (list) 相比有什么优劣？
+
+  4. [代码追踪] 从 ToolCallAgent.execute_tool() 开始，追踪一次 PlanningTool
+     的 "create" 命令的完整执行流程，写出每一步的调用和返回值。
+
+  5. [动手题] 参照 Terminate 工具的实现，设计一个新的工具 "Calculator"，
+     能执行基本的数学运算（加减乘除）。写出完整的类定义，包括：
+     - name, description, parameters 定义
+     - execute 方法实现
+     - 错误处理
+
+  6. [分析题] WebSearch 的多引擎回退策略中，_try_all_engines 和外层的
+     retry 循环形成了两层重试。画出完整的重试流程图。
+
+【扩展资料】
+  - OpenAI function calling 参数格式: JSON Schema 规范
+  - Python multiprocessing 安全性: https://docs.python.org/3/library/multiprocessing.html
+  - 搜索引擎 API 对比: Google vs Bing vs DuckDuckGo
+  - Tool Use / Function Calling 设计模式综述
+
+
+================================================================================
+                  第5天: 浏览器 Agent 与 MCP 协议集成
+================================================================================
+
+【今日主题】
+  理解浏览器自动化工具和 MCP 协议的完整实现
+
+【阅读内容】（按顺序阅读）
+
+  1. app/tool/browser_use_tool.py   — 浏览器工具（约 560 行，今天的重点）
+  2. app/agent/browser.py           — 浏览器 Agent + BrowserContextHelper
+  3. app/prompt/browser.py          — 浏览器 Agent 的提示词
+  4. app/tool/mcp.py                — MCP 客户端工具（MCPClientTool, MCPClients）
+  5. app/mcp/server.py              — MCP 服务器实现
+  6. app/agent/mcp.py               — MCP Agent
+  7. app/prompt/mcp.py              — MCP Agent 的提示词
+  8. run_mcp.py / run_mcp_server.py — MCP 启动入口
+
+【重点理解】
+  - BrowserUseTool 的设计：
+    * 16种浏览器操作（导航、点击、输入、滚动、提取等）
+    * asyncio.Lock 保证线程安全
+    * _ensure_browser_initialized 的延迟初始化
+    * extract_content 如何结合 LLM 进行智能提取
+    * get_current_state 返回完整的页面状态（含截图）
+    * 代理(proxy)和 CDP/WSS 远程浏览器连接支持
+  - BrowserContextHelper 的作用：
+    * 从浏览器获取状态信息
+    * 动态构建 next_step_prompt（包含 URL、标签页、滚动位置）
+    * 将截图注入 Agent 记忆（多模态上下文）
+  - BrowserAgent vs Manus 中的浏览器使用差异
+  - MCP (Model Context Protocol) 的完整架构：
+    * MCPClientTool：远程工具的本地代理
+    * MCPClients：多服务器连接管理（SSE / stdio 两种传输）
+    * _initialize_and_list_tools：动态发现远程工具
+    * _sanitize_tool_name：工具名清理策略
+    * MCPServer：本地工具暴露为 MCP 服务
+  - MCPAgent 的特殊行为：
+    * 定期刷新工具列表（_refresh_tools_interval）
+    * 检测工具变化（新增/删除/修改）
+    * 服务关闭的优雅退出
+
+【练习题目】
+
+  1. [代码分析] BrowserUseTool.execute() 方法中使用了 async with self.lock，
+     为什么需要这个锁？如果去掉会出现什么问题？
+
+  2. [代码追踪] 追踪 BrowserAgent.think() 的执行流程：
+     - 何时调用 get_browser_state？
+     - 截图是如何加入到 Agent 的记忆中的？
+     - next_step_prompt 的动态构建过程是怎样的？
+
+  3. [设计题] extract_content 动作使用 LLM 来理解页面内容，
+     分析这种设计的优缺点。能否设计一个不依赖 LLM 的替代方案？
+
+  4. [代码分析] MCPClients 继承自 ToolCollection，但又有自己的 sessions 管理。
+     分析这种设计中继承关系是否恰当，会不会导致状态不一致？
+
+  5. [架构题] 画出 MCP 的完整通信架构图：
+     Manus Agent → MCPClients → MCPClientTool → Session → MCP Server
+     标注每一层的职责和数据流向。
+
+  6. [思考题] MCP 协议的 stdio 模式和 SSE 模式各适合什么场景？
+     它们在连接管理和错误处理方面有什么差异？
+
+【扩展资料】
+  - browser_use 库: https://github.com/browser-use/browser-use
+  - Playwright (底层浏览器自动化): https://playwright.dev/python/
+  - MCP 协议官方文档: https://modelcontextprotocol.io/
+  - MCP Python SDK: https://github.com/modelcontextprotocol/python-sdk
+  - SSE (Server-Sent Events) 协议: https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events
+
+
+================================================================================
+                     第6天: Manus Agent 与 Flow 编排系统
+================================================================================
+
+【今日主题】
+  理解顶层 Agent (Manus) 的组合设计以及 Flow 多 Agent 协作编排
+
+【阅读内容】（按顺序阅读）
+
+  1. app/agent/manus.py             — Manus Agent（顶层 Agent 实现）
+  2. app/prompt/manus.py            — Manus 的提示词
+  3. app/agent/swe.py               — SWE Agent（软件工程 Agent）
+  4. app/prompt/swe.py              — SWE Agent 的提示词
+  5. app/agent/data_analysis.py     — 数据分析 Agent（如存在）
+  6. app/flow/base.py               — Flow 基类
+  7. app/flow/planning.py           — PlanningFlow（约 440 行，核心编排逻辑）
+  8. app/flow/flow_factory.py       — Flow 工厂
+  9. run_flow.py                    — Flow 启动入口
+
+【重点理解】
+  - Manus Agent 的设计哲学：
+    * 组合五种核心工具：PythonExecute, BrowserUseTool, StrReplaceEditor, AskHuman, Terminate
+    * MCP 远程工具的动态集成
+    * 异步工厂方法 create() 的设计动机
+    * think() 方法中的浏览器上下文感知
+    * cleanup() 的多层资源清理
+  - SWE Agent 的专注设计：
+    * 仅使用 Bash + StrReplaceEditor + Terminate
+    * 无 next_step_prompt（自主决策）
+  - BaseFlow 的多 Agent 管理：
+    * agents 字典的灵活初始化（单个/列表/字典）
+    * primary_agent 概念
+  - PlanningFlow 的完整编排逻辑：
+    * _create_initial_plan：LLM 驱动的计划生成
+    * _get_current_step_info：步骤状态追踪
+    * _execute_step：委派给合适的 Agent 执行
+    * _mark_step_completed：状态更新
+    * _finalize_plan：总结生成
+    * PlanStepStatus 枚举的状态流转
+    * 多 Agent 选择策略（基于步骤类型）
+  - FlowFactory 的工厂模式应用
+
+【练习题目】
+
+  1. [对比分析] 对比 Manus Agent 和 SWE Agent：
+     - 它们的工具集有什么不同？
+     - system_prompt 的差异体现了什么设计意图？
+     - 哪个更通用？哪个更专注？
+
+  2. [代码追踪] 从 run_flow.py 开始，追踪 PlanningFlow 的完整执行流程：
+     FlowFactory.create_flow() → flow.execute("任务描述") → ...
+     画出完整的时序图（Sequence Diagram）。
+
+  3. [代码分析] PlanningFlow._create_initial_plan() 中：
+     - 如何构建 system message 让 LLM 生成计划？
+     - 多 Agent 时如何在提示词中描述可用的 Agent？
+     - 如果 LLM 没有调用 planning tool，会发生什么？
+
+  4. [设计题] PlanningFlow 当前只有一种 Flow 类型（PLANNING），
+     如果要新增一种 "Pipeline" 类型的 Flow（Agent A 的输出作为 Agent B 的输入），
+     你会如何设计？需要修改哪些文件？
+
+  5. [架构题] 画出 PlanningFlow 的状态流转图：
+     Plan 创建 → Step 分配 → Agent 执行 → Step 完成 → 下一个 Step → ... → 计划总结
+     标注每个阶段的关键方法和可能的异常分支。
+
+  6. [思考题] Manus.think() 中检测浏览器使用的逻辑：
+     ```python
+     browser_in_use = any(
+         tc.function.name == BrowserUseTool().name
+         for msg in recent_messages
+         if msg.tool_calls
+         for tc in msg.tool_calls
+     )
+     ```
+     这段代码每次都会实例化一个新的 BrowserUseTool()，这是否有性能问题？
+     如何优化？
+
+【扩展资料】
+  - SWE-Agent 论文: "SWE-agent: Agent-Computer Interfaces Enable Automated Software Engineering"
+    https://arxiv.org/abs/2405.15793
+  - Multi-Agent 编排框架对比: AutoGen, CrewAI, LangGraph
+  - 工厂模式 (Factory Pattern): https://refactoring.guru/design-patterns/factory-method
+  - Agent 规划能力研究: "Understanding the planning of LLM agents: A survey"
+
+
+================================================================================
+              第7天: 进阶模块、测试与整体回顾
+================================================================================
+
+【今日主题】
+  补全边缘模块、沙箱系统、A2A 协议，并做整体复习
+
+【阅读内容】（按顺序阅读）
+
+  1. app/sandbox/ 目录              — 沙箱执行环境（Docker 隔离）
+  2. app/tool/sandbox/ 目录         — 沙箱中的工具变体
+  3. app/agent/sandbox_agent.py     — 沙箱 Agent
+  4. sandbox_main.py                — 沙箱模式入口
+  5. app/daytona/ 目录              — Daytona 远程沙箱集成
+  6. protocol/a2a/ 目录             — Agent-to-Agent 协议实现
+  7. app/tool/ask_human.py          — 人机交互工具
+  8. app/tool/create_chat_completion.py — 内部 LLM 调用工具
+  9. app/tool/crawl4ai.py           — 网页爬取工具
+  10. app/tool/file_operators.py    — 文件操作工具
+  11. tests/ 目录                   — 测试文件
+
+【重点理解】
+  - 沙箱系统的设计：
+    * Docker 容器隔离
+    * 本地工具在沙箱中的适配（对比 sb_browser_tool vs browser_use_tool）
+    * 安全策略：network_enabled, memory_limit, cpu_limit, timeout
+  - Daytona 远程沙箱：
+    * 与本地 Docker 沙箱的区别
+    * API 驱动的远程执行
+  - A2A (Agent-to-Agent) 协议：
+    * agent_executor.py 的消息传递
+    * 多 Agent 通信的标准化
+  - AskHuman 工具的人机交互设计
+  - 整体测试策略
+
+【练习题目】
+
+  1. [对比题] 对比三种执行环境：
+     | 维度     | 本地执行 | Docker 沙箱 | Daytona 远程沙箱 |
+     | 安全性   |          |             |                  |
+     | 性能     |          |             |                  |
+     | 灵活性   |          |             |                  |
+     | 适用场景 |          |             |                  |
+
+  2. [架构回顾] 画出 OpenManus 的完整架构分层图（最终版）：
+     * 入口层（main.py, run_flow.py, run_mcp.py）
+     * Flow 编排层（BaseFlow, PlanningFlow, FlowFactory）
+     * Agent 层（BaseAgent → ReActAgent → ToolCallAgent → Manus/SWE/Browser/MCP）
+     * Tool 层（BaseTool, ToolCollection, 各种具体工具）
+     * LLM 层（LLM, TokenCounter）
+     * 基础设施层（Config, Schema, Logger, Exceptions）
+
+  3. [设计模式总结] 列举整个项目中用到的所有设计模式，
+     包括它们在哪个文件中使用以及解决了什么问题：
+     - 单例模式：Config, LLM
+     - 工厂模式：FlowFactory, Message 的类方法
+     - 策略模式：搜索引擎选择
+     - 模板方法模式：BaseAgent.run() → step()
+     - 观察者模式：（是否有使用？）
+     - 代理模式：MCPClientTool
+     - ...
+
+  4. [综合动手题] 设计并实现一个新的 Agent "ResearchAgent"：
+     - 继承 ToolCallAgent
+     - 工具集：WebSearch + BrowserUseTool + PythonExecute + Terminate
+     - system_prompt：专注于信息收集和分析
+     - 写出完整的类定义
+
+  5. [性能分析] 分析 OpenManus 在以下场景下的性能瓶颈：
+     a) 长对话（100+ 轮消息）
+     b) 多工具并发调用
+     c) 大量浏览器操作
+     提出优化建议。
+
+  6. [开放题] 如果你是 OpenManus 的维护者，你会优先改进哪些方面？
+     列出至少 5 个改进建议并说明理由。
+
+
+================================================================================
+                           附录A: 关键文件速查表
+================================================================================
+
+核心文件（必读）：
+  app/schema.py              — 数据模型
+  app/config.py              — 配置系统
+  app/llm.py                 — LLM 集成
+  app/agent/base.py          — Agent 基类
+  app/agent/react.py         — ReAct Agent
+  app/agent/toolcall.py      — 工具调用 Agent
+  app/agent/manus.py         — Manus Agent
+  app/tool/base.py           — 工具基类
+  app/tool/tool_collection.py — 工具集合
+  app/flow/planning.py       — 计划编排
+
+辅助文件（选读）：
+  app/tool/python_execute.py — Python 执行
+  app/tool/browser_use_tool.py — 浏览器自动化
+  app/tool/web_search.py     — Web 搜索
+  app/tool/mcp.py            — MCP 客户端
+  app/mcp/server.py          — MCP 服务器
+
+
+================================================================================
+                         附录B: 每日学习时间建议
+================================================================================
+
+  第1天: 2-3 小时（较轻松，建立全局观）
+  第2天: 3-4 小时（LLM 层代码量大，需仔细阅读）
+  第3天: 3-4 小时（Agent 继承体系是核心，最重要的一天）
+  第4天: 3-4 小时（工具种类多，重点理解设计模式）
+  第5天: 3-4 小时（浏览器和 MCP 较复杂）
+  第6天: 3-4 小时（Flow 编排需要整合前面的知识）
+  第7天: 2-3 小时（回顾 + 补全 + 综合练习）
+
+  总计: 约 20-25 小时
+
+
+================================================================================
+                         附录C: 推荐学习方法
+================================================================================
+
+  1. 先跑通项目：阅读 README，配置好环境，成功运行 main.py
+  2. 自顶向下阅读：从入口开始，沿着调用链往下追踪
+  3. 画图辅助：每天画一张核心流程图或类图
+  4. 做笔记：每个文件读完后写 3 句话总结
+  5. 做练习：每天至少完成 3 道练习题
+  6. 动手改代码：尝试添加一个新工具或修改一个 Agent 的行为
+  7. 对比学习：与 LangChain / AutoGen 等框架对比设计理念
+
+================================================================================
+                       祝学习顺利！ — Generated by Claude
+================================================================================
